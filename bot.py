@@ -269,6 +269,24 @@ def remove_slot_value(cid, hhmm):
         ch["slots"] = [s for s in ch["slots"] if s != hhmm]; save_channels()
     return "ok"
 
+# ---------- Send mode (channel / only download) ----------
+send_modes = {}   # uid -> "channel" | "download"
+
+def load_modes():
+    global send_modes
+    data = load_json("send_modes")
+    send_modes = {int(k): v for k, v in data.items()} if isinstance(data, dict) else {}
+
+def save_modes():
+    save_json("send_modes", {str(k): v for k, v in send_modes.items()})
+
+def get_send_mode(uid): return send_modes.get(uid, "channel")
+
+def toggle_send_mode(uid):
+    new = "download" if get_send_mode(uid) == "channel" else "channel"
+    send_modes[uid] = new; save_modes()
+    return new
+
 # ---------- Admins ----------
 admins = set()
 
@@ -359,7 +377,13 @@ def reschedule_affected(removed, cid):
     return len(moved)
 
 # ---------- Download & Posting ----------
-def download_video(url):
+def extract_title(info):
+    t = (info.get("title") or "").strip()
+    desc = (info.get("description") or "").strip()
+    if desc and (not t or t.lower().startswith(("video by", "reel by"))): t = desc
+    return t[:900]
+
+def download_video(url, want_info=False):
     fid = uuid.uuid4().hex
     tmpl = os.path.join(DOWNLOAD_DIR, f"{fid}.%(ext)s")
     opts = {"outtmpl": tmpl, "format": "best[ext=mp4][filesize<50M]/best[ext=mp4]/best",
@@ -372,7 +396,7 @@ def download_video(url):
     if not os.path.exists(p):
         for n in os.listdir(DOWNLOAD_DIR):
             if n.startswith(fid): p = os.path.join(DOWNLOAD_DIR, n); break
-    return p
+    return (p, extract_title(info)) if want_info else p
 
 def safe_remove(path):
     try:
@@ -524,12 +548,16 @@ def screen_main(uid):
     with queue_lock: items = [i for i in load_queue() if i.get("channel") == cid]
     name = html.escape(ch["title"]) if ch else "—"
     lines = [f"📋 <b>Menu</b>\n📡 Channel: <b>{name}</b>", f"📅 Queue: <b>{len(items)}</b>"]
+    mode = get_send_mode(uid)
+    lines.append("📤 Mode: <b>Channel e jabe</b>" if mode == "channel"
+                 else "📥 Mode: <b>Shudhu download</b> (channel e jabe na)")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
     lines.append(f"🕒 Slot: {format_channel_slots(cid)}")
     cc = len(channel_captions(cid))
     lines.append(f"📝 Caption: {cc} ta (bold)" if cc else "📝 Caption: nai")
     lines.append("\nPost forward korun ba link pathan.")
     kb = types.InlineKeyboardMarkup()
+    kb.row(btn("🔀 Mode: 📡 Channel e jabe" if mode == "channel" else "🔀 Mode: 📥 Shudhu download", "md:t"))
     kb.row(btn("📅 Queue", "q:l:0"), btn("🕒 Slots", "s:list"))
     kb.row(btn("📝 Caption", "c:show"), btn("📡 Channel", "ch:list"))
     kb.row(btn("🗑 Shob bad den", "x:ask"), btn("ℹ️ Help", "h:help"))
@@ -761,6 +789,10 @@ def on_callback(call):
         if key == "noop": pass
         elif key == "m": pending.clear(); render(msg, screen_main(uid))
         elif key == "h": render(msg, screen_help(uid))
+        elif key == "md":
+            new = toggle_send_mode(uid)
+            toast = "📡 Channel e jabe" if new == "channel" else "📥 Shudhu download"
+            render(msg, screen_main(uid))
         elif key == "q": render(msg, screen_queue(uid, int(parts[2])))
         elif key == "qi": render(msg, screen_item(uid, parts[1]))
         elif key == "qt": render(msg, screen_time(uid, parts[1]))
@@ -918,6 +950,9 @@ def handle_any(m):
         if urls: start_bulk(m.from_user.id, urls)
         else: bot.reply_to(m, "Instagram/Facebook link pathan, ba post forward korun.")
         return
+    if get_send_mode(m.from_user.id) == "download":
+        bot.reply_to(m, "📥 Download mode on ache — forward post queue te jabe na.\nLink pathan, ba Menu theke Channel mode on korun.")
+        return
     schedule_post(m)
 
 # ---------- Inbox channel ----------
@@ -972,15 +1007,28 @@ def send_saved_video(chat_id, fp):
                                   timeout=120, disable_notification=True)
     return send_with_retry(_)
 
+def send_download_only(chat_id, fp, title):
+    cap = f"<code>{html.escape(title)}</code>" if title else "💾 Title paoa jayni."
+    def _():
+        with open(fp, "rb") as v:
+            return bot.send_video(chat_id, v, caption=cap, parse_mode="HTML",
+                                  supports_streaming=True, timeout=120)
+    return send_with_retry(_)
+
 def process_link(url, cid, user_id):
-    with queue_lock:
-        if any(i.get("url") == url and i.get("channel") == cid for i in load_queue()):
-            return "dup", None
+    mode = get_send_mode(user_id)
+    if mode == "channel":
+        with queue_lock:
+            if any(i.get("url") == url and i.get("channel") == cid for i in load_queue()):
+                return "dup", None
     fp = None
     try:
         with download_lock:
-            fp = download_video(url)
+            fp, title = download_video(url, want_info=True)
             if os.path.getsize(fp) > MAX_FILE_SIZE: return "big", None
+            if mode == "download":
+                send_download_only(user_id, fp, title)
+                return "sent", None
             sent = send_saved_video(user_id, fp)
         if sent.video: kind, media = "video", sent.video
         else: kind, media = "document", sent.document
@@ -994,7 +1042,7 @@ def process_link(url, cid, user_id):
     finally: safe_remove(fp)
 
 def run_bulk(user_id, cid, status, urls, job_id, stop):
-    total = len(urls); ok_slots, dup, big, failed = [], 0, 0, []
+    total = len(urls); ok_slots, dup, big, failed = [], 0, 0, []; sent_n = 0
     stopped = False; n = 1
     def stop_markup():
         kb = types.InlineKeyboardMarkup(); kb.row(types.InlineKeyboardButton("⏹ Bondho", callback_data=f"b:{job_id}")); return kb
@@ -1008,18 +1056,21 @@ def run_bulk(user_id, cid, status, urls, job_id, stop):
         r, info = process_link(url, cid, user_id)
         if r == "ok": ok_slots.append(info)
         elif r == "dup": dup += 1
+        elif r == "sent": sent_n += 1
         elif r == "big": big += 1; failed.append(url)
         else: failed.append(url)
         time.sleep(1.5)
     bulk_jobs.pop(job_id, None)
     if total == 1 and not stopped:
         if ok_slots: edit(f"✅ Ready. <b>{html.escape(str(cid))}</b> e jabe: <b>{pretty_time(ok_slots[0])}</b>")
+        elif sent_n: edit("✅ Video + title pathano hoyeche (channel e jabe na).")
         elif dup: edit("⚠️ Agei queue te ache.")
         elif big: edit("⚠️ 50 MB boro.")
         else: edit("❌ Download fail. Private/deleted/unsupported.")
         return
     lines = ["🛑 <b>Bondho.</b>" if stopped else "🏁 <b>Shesh!</b>", ""]
-    lines.append(f"✅ Schedule: <b>{len(ok_slots)}</b>")
+    if sent_n: lines.append(f"📥 Download pathano: <b>{sent_n}</b>")
+    if ok_slots or not sent_n: lines.append(f"✅ Schedule: <b>{len(ok_slots)}</b>")
     if dup: lines.append(f"⚠️ Duplicate: {dup}")
     if big: lines.append(f"⚠️ 50MB+: {big}")
     if len(failed) - big: lines.append(f"❌ Fail: {len(failed) - big}")
@@ -1046,7 +1097,8 @@ def start_bulk(user_id, raw_urls):
         if u not in seen: seen.add(u); clean.append(u)
     clean = clean[:100]
     if not clean: return 0
-    status = bot.send_message(user_id, f"⏳ {len(clean)} ta link paoa gelo → {html.escape(str(cid))}")
+    dest = "📥 shudhu download" if get_send_mode(user_id) == "download" else html.escape(str(cid))
+    status = bot.send_message(user_id, f"⏳ {len(clean)} ta link paoa gelo → {dest}")
     job_id = uuid.uuid4().hex[:8]; stop = threading.Event(); bulk_jobs[job_id] = stop
     threading.Thread(target=run_bulk, args=(user_id, cid, status, clean, job_id, stop), daemon=True).start()
     return len(clean)
@@ -1056,6 +1108,7 @@ if __name__ == "__main__":
     load_channels()
     load_active()
     load_admins()
+    load_modes()
     keep_alive()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     log.info("API: %s | Inbox: %s", "ON" if API_KEY else "OFF", INBOX_CHANNEL_ID or "not set")
