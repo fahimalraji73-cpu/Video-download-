@@ -269,6 +269,20 @@ def remove_slot_value(cid, hhmm):
         ch["slots"] = [s for s in ch["slots"] if s != hhmm]; save_channels()
     return "ok"
 
+# ---------- Per-channel upload type (schedule / direct) ----------
+def is_direct(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        return bool(ch and ch.get("direct"))
+
+def toggle_direct(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return None
+        ch["direct"] = not ch.get("direct", False)
+        save_channels()
+        return ch["direct"]
+
 # ---------- Send mode (channel / only download) ----------
 send_modes = {}   # uid -> "channel" | "download"
 
@@ -559,6 +573,9 @@ def screen_main(uid):
     mode = get_send_mode(uid)
     lines.append("📤 Mode: <b>Channel e jabe</b>" if mode == "channel"
                  else "📥 Mode: <b>Shudhu download</b> (channel e jabe na)")
+    direct = is_direct(cid)
+    if mode == "channel":
+        lines.append("⚡ Upload: <b>Direct</b> (link dile sathe sathe)" if direct else "⏱ Upload: <b>Schedule</b> (slot onujayi)")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
     lines.append(f"🕒 Slot: {format_channel_slots(cid)}")
     cc = len(channel_captions(cid))
@@ -566,6 +583,8 @@ def screen_main(uid):
     lines.append("\nPost forward korun ba link pathan.")
     kb = types.InlineKeyboardMarkup()
     kb.row(btn("🔀 Mode: 📡 Channel e jabe" if mode == "channel" else "🔀 Mode: 📥 Shudhu download", "md:t"))
+    if mode == "channel":
+        kb.row(btn("⚡ Upload: Direct" if direct else "⏱ Upload: Schedule", "dr:t"))
     kb.row(btn("📅 Queue", "q:l:0"), btn("🕒 Slots", "s:list"))
     kb.row(btn("📝 Caption", "c:show"), btn("📡 Channel", "ch:list"))
     kb.row(btn("🗑 Shob bad den", "x:ask"), btn("ℹ️ Help", "h:help"))
@@ -797,6 +816,10 @@ def on_callback(call):
         if key == "noop": pass
         elif key == "m": pending.clear(); render(msg, screen_main(uid))
         elif key == "h": render(msg, screen_help(uid))
+        elif key == "dr":
+            r = toggle_direct(cid)
+            toast = "⚡ Direct upload" if r else "⏱ Schedule upload"
+            render(msg, screen_main(uid))
         elif key == "md":
             new = toggle_send_mode(uid)
             toast = "📡 Channel e jabe" if new == "channel" else "📥 Shudhu download"
@@ -934,6 +957,12 @@ def schedule_post(m):
         else: label = "📩 Post"
         entry = {"label": label, "kind": "copy", "src_chat": m.chat.id, "src_msg": m.message_id,
                  "source": "forward"}
+    if is_direct(cid):
+        entry["channel"] = cid
+        try: send_item(entry)
+        except Exception as exc:
+            return bot.reply_to(m, f"❌ Direct upload fail: {html.escape(str(exc))}")
+        return bot.reply_to(m, f"✅ <b>{html.escape(str(cid))}</b> e direct upload hoyeche.")
     slot = enqueue(entry, cid)
     note = ""
     if entry["kind"] in CAPTION_KINDS:
@@ -1035,9 +1064,18 @@ def send_download_only(chat_id, fp, title, thumb=None):
             except Exception as exc: log.warning("thumb send fail: %s", exc)
     return sent
 
+def post_file_now(cid, fp):
+    kw = build_caption_kw(cid); used = bool(kw)
+    def _():
+        with open(fp, "rb") as v:
+            return bot.send_video(cid, v, supports_streaming=True, timeout=120, **kw)
+    send_with_retry(_)
+    if used: advance_channel_caption(cid)
+
 def process_link(url, cid, user_id):
     mode = get_send_mode(user_id)
-    if mode == "channel":
+    direct = mode == "channel" and is_direct(cid)
+    if mode == "channel" and not direct:
         with queue_lock:
             if any(i.get("url") == url and i.get("channel") == cid for i in load_queue()):
                 return "dup", None
@@ -1049,6 +1087,9 @@ def process_link(url, cid, user_id):
             if mode == "download":
                 send_download_only(user_id, fp, title, thumb)
                 return "sent", None
+            if direct:
+                post_file_now(cid, fp)
+                return "direct", None
             sent = send_saved_video(user_id, fp)
         if sent.video: kind, media = "video", sent.video
         else: kind, media = "document", sent.document
@@ -1062,7 +1103,7 @@ def process_link(url, cid, user_id):
     finally: safe_remove(fp); safe_remove(thumb)
 
 def run_bulk(user_id, cid, status, urls, job_id, stop):
-    total = len(urls); ok_slots, dup, big, failed = [], 0, 0, []; sent_n = 0
+    total = len(urls); ok_slots, dup, big, failed = [], 0, 0, []; sent_n = 0; direct_n = 0
     stopped = False; n = 1
     def stop_markup():
         kb = types.InlineKeyboardMarkup(); kb.row(types.InlineKeyboardButton("⏹ Bondho", callback_data=f"b:{job_id}")); return kb
@@ -1077,20 +1118,23 @@ def run_bulk(user_id, cid, status, urls, job_id, stop):
         if r == "ok": ok_slots.append(info)
         elif r == "dup": dup += 1
         elif r == "sent": sent_n += 1
+        elif r == "direct": direct_n += 1
         elif r == "big": big += 1; failed.append(url)
         else: failed.append(url)
         time.sleep(1.5)
     bulk_jobs.pop(job_id, None)
     if total == 1 and not stopped:
         if ok_slots: edit(f"✅ Ready. <b>{html.escape(str(cid))}</b> e jabe: <b>{pretty_time(ok_slots[0])}</b>")
+        elif direct_n: edit(f"✅ <b>{html.escape(str(cid))}</b> e direct upload hoyeche.")
         elif sent_n: edit("✅ Video + title + thumbnail pathano hoyeche (channel e jabe na).")
         elif dup: edit("⚠️ Agei queue te ache.")
         elif big: edit("⚠️ 50 MB boro.")
         else: edit("❌ Download fail. Private/deleted/unsupported.")
         return
     lines = ["🛑 <b>Bondho.</b>" if stopped else "🏁 <b>Shesh!</b>", ""]
+    if direct_n: lines.append(f"⚡ Direct upload: <b>{direct_n}</b>")
     if sent_n: lines.append(f"📥 Download pathano: <b>{sent_n}</b>")
-    if ok_slots or not sent_n: lines.append(f"✅ Schedule: <b>{len(ok_slots)}</b>")
+    if ok_slots or not (sent_n or direct_n): lines.append(f"✅ Schedule: <b>{len(ok_slots)}</b>")
     if dup: lines.append(f"⚠️ Duplicate: {dup}")
     if big: lines.append(f"⚠️ 50MB+: {big}")
     if len(failed) - big: lines.append(f"❌ Fail: {len(failed) - big}")
@@ -1117,7 +1161,9 @@ def start_bulk(user_id, raw_urls):
         if u not in seen: seen.add(u); clean.append(u)
     clean = clean[:100]
     if not clean: return 0
-    dest = "📥 shudhu download" if get_send_mode(user_id) == "download" else html.escape(str(cid))
+    if get_send_mode(user_id) == "download": dest = "📥 shudhu download"
+    elif is_direct(cid): dest = f"⚡ direct upload → {html.escape(str(cid))}"
+    else: dest = html.escape(str(cid))
     status = bot.send_message(user_id, f"⏳ {len(clean)} ta link paoa gelo → {dest}")
     job_id = uuid.uuid4().hex[:8]; stop = threading.Event(); bulk_jobs[job_id] = stop
     threading.Thread(target=run_bulk, args=(user_id, cid, status, clean, job_id, stop), daemon=True).start()
