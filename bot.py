@@ -383,20 +383,28 @@ def extract_title(info):
     if desc and (not t or t.lower().startswith(("video by", "reel by"))): t = desc
     return t[:900]
 
-def download_video(url, want_info=False):
+def find_thumb(fid, video_path):
+    for n in os.listdir(DOWNLOAD_DIR):
+        full = os.path.join(DOWNLOAD_DIR, n)
+        if n.startswith(fid) and full != video_path and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            return full
+    return None
+
+def download_video(url, want_info=False, want_thumb=False):
     fid = uuid.uuid4().hex
     tmpl = os.path.join(DOWNLOAD_DIR, f"{fid}.%(ext)s")
     opts = {"outtmpl": tmpl, "format": "best[ext=mp4][filesize<50M]/best[ext=mp4]/best",
             "noplaylist": True, "quiet": True, "no_warnings": True,
             "socket_timeout": 30, "retries": 3}
     if os.path.exists("cookies.txt"): opts["cookiefile"] = "cookies.txt"
+    if want_thumb: opts["writethumbnail"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         p = ydl.prepare_filename(info)
     if not os.path.exists(p):
         for n in os.listdir(DOWNLOAD_DIR):
             if n.startswith(fid): p = os.path.join(DOWNLOAD_DIR, n); break
-    return (p, extract_title(info)) if want_info else p
+    return (p, extract_title(info), find_thumb(fid, p) if want_thumb else None) if want_info else p
 
 def safe_remove(path):
     try:
@@ -1007,13 +1015,25 @@ def send_saved_video(chat_id, fp):
                                   timeout=120, disable_notification=True)
     return send_with_retry(_)
 
-def send_download_only(chat_id, fp, title):
+def send_download_only(chat_id, fp, title, thumb=None):
     cap = f"<code>{html.escape(title)}</code>" if title else "💾 Title paoa jayni."
     def _():
         with open(fp, "rb") as v:
             return bot.send_video(chat_id, v, caption=cap, parse_mode="HTML",
                                   supports_streaming=True, timeout=120)
-    return send_with_retry(_)
+    sent = send_with_retry(_)
+    if thumb and os.path.exists(thumb):
+        def _photo():
+            with open(thumb, "rb") as f:
+                return bot.send_photo(chat_id, f, caption="🖼 Thumbnail", timeout=60)
+        def _doc():
+            with open(thumb, "rb") as f:
+                return bot.send_document(chat_id, f, caption="🖼 Thumbnail", timeout=60)
+        try: send_with_retry(_photo)
+        except Exception:
+            try: send_with_retry(_doc)
+            except Exception as exc: log.warning("thumb send fail: %s", exc)
+    return sent
 
 def process_link(url, cid, user_id):
     mode = get_send_mode(user_id)
@@ -1021,13 +1041,13 @@ def process_link(url, cid, user_id):
         with queue_lock:
             if any(i.get("url") == url and i.get("channel") == cid for i in load_queue()):
                 return "dup", None
-    fp = None
+    fp = thumb = None
     try:
         with download_lock:
-            fp, title = download_video(url, want_info=True)
+            fp, title, thumb = download_video(url, want_info=True, want_thumb=(mode == "download"))
             if os.path.getsize(fp) > MAX_FILE_SIZE: return "big", None
             if mode == "download":
-                send_download_only(user_id, fp, title)
+                send_download_only(user_id, fp, title, thumb)
                 return "sent", None
             sent = send_saved_video(user_id, fp)
         if sent.video: kind, media = "video", sent.video
@@ -1039,7 +1059,7 @@ def process_link(url, cid, user_id):
         log.warning("DL error %s: %s", url, exc); return "fail", None
     except Exception as exc:
         log.exception("Unexpected %s: %s", url, exc); return "fail", None
-    finally: safe_remove(fp)
+    finally: safe_remove(fp); safe_remove(thumb)
 
 def run_bulk(user_id, cid, status, urls, job_id, stop):
     total = len(urls); ok_slots, dup, big, failed = [], 0, 0, []; sent_n = 0
@@ -1063,7 +1083,7 @@ def run_bulk(user_id, cid, status, urls, job_id, stop):
     bulk_jobs.pop(job_id, None)
     if total == 1 and not stopped:
         if ok_slots: edit(f"✅ Ready. <b>{html.escape(str(cid))}</b> e jabe: <b>{pretty_time(ok_slots[0])}</b>")
-        elif sent_n: edit("✅ Video + title pathano hoyeche (channel e jabe na).")
+        elif sent_n: edit("✅ Video + title + thumbnail pathano hoyeche (channel e jabe na).")
         elif dup: edit("⚠️ Agei queue te ache.")
         elif big: edit("⚠️ 50 MB boro.")
         else: edit("❌ Download fail. Private/deleted/unsupported.")
