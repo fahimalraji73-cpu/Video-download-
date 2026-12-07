@@ -508,6 +508,8 @@ def scheduler_loop():
     while True:
         try: process_due()
         except Exception as exc: log.exception("sched: %s", exc)
+        try: autofill_tick()
+        except Exception as exc: log.exception("autofill: %s", exc)
         time.sleep(20)
 
 # ---------- Helpers ----------
@@ -576,6 +578,8 @@ def screen_main(uid):
     direct = is_direct(cid)
     if mode == "channel":
         lines.append("⚡ Upload: <b>Direct</b> (link dile sathe sathe)" if direct else "⏱ Upload: <b>Schedule</b> (slot onujayi)")
+    af = is_autofill(cid)
+    lines.append(f"🔁 Auto-fill: <b>ON</b> (pool e {len(load_pool())} ta link)" if af else "🔁 Auto-fill: OFF")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
     lines.append(f"🕒 Slot: {format_channel_slots(cid)}")
     cc = len(channel_captions(cid))
@@ -585,6 +589,7 @@ def screen_main(uid):
     kb.row(btn("🔀 Mode: 📡 Channel e jabe" if mode == "channel" else "🔀 Mode: 📥 Shudhu download", "md:t"))
     if mode == "channel":
         kb.row(btn("⚡ Upload: Direct" if direct else "⏱ Upload: Schedule", "dr:t"))
+    kb.row(btn("🔁 Auto-fill: ✅ ON" if af else "🔁 Auto-fill: OFF", "af:t"))
     kb.row(btn("📅 Queue", "q:l:0"), btn("🕒 Slots", "s:list"))
     kb.row(btn("📝 Caption", "c:show"), btn("📡 Channel", "ch:list"))
     kb.row(btn("🗑 Shob bad den", "x:ask"), btn("ℹ️ Help", "h:help"))
@@ -726,6 +731,25 @@ def open_menu(m):
                      reply_markup=reply_keyboard())
     send_screen(m.chat.id, screen_main(m.from_user.id))
 
+@bot.message_handler(commands=["pool", "pooladd", "poolclear"])
+def pool_cmd(m):
+    if not is_admin_message(m): return deny(m)
+    cmd = m.text.split()[0].split("@")[0].lower()
+    if cmd == "/pooladd":
+        urls = URL_PATTERN.findall(m.text)
+        if not urls: return bot.reply_to(m, "Likhen: /pooladd link1 link2 ...")
+        added, total = pool_add(urls)
+        return bot.reply_to(m, f"📥 {added} ta notun link pool e add hoyeche.\nPool e ekhon: <b>{total}</b> ta.")
+    if cmd == "/poolclear":
+        save_pool([])
+        return bot.reply_to(m, "🗑 Pool khali kora hoyeche.")
+    pool = load_pool()
+    if not pool: return bot.reply_to(m, "📭 Pool khali.")
+    lines = [f"📦 <b>Pool: {len(pool)} ta link</b>", "", "Porer gulo:"]
+    lines += [html.escape(u) for u in pool[:5]]
+    if len(pool) > 5: lines.append(f"... aro {len(pool) - 5} ta")
+    reply_long(m, lines)
+
 @bot.message_handler(commands=["testdb"])
 def test_db(m):
     if not is_owner_message(m): return deny(m)
@@ -816,6 +840,10 @@ def on_callback(call):
         if key == "noop": pass
         elif key == "m": pending.clear(); render(msg, screen_main(uid))
         elif key == "h": render(msg, screen_help(uid))
+        elif key == "af":
+            r = toggle_autofill(cid)
+            toast = "🔁 Auto-fill ON" if r else "Auto-fill OFF"
+            render(msg, screen_main(uid))
         elif key == "dr":
             r = toggle_direct(cid)
             toast = "⚡ Direct upload" if r else "⏱ Schedule upload"
@@ -1016,7 +1044,12 @@ def handle_channel_post(m):
         return
     if str(chat.id) != INBOX_CHANNEL_ID: return
     urls = URL_PATTERN.findall(m.text or "")
-    if urls: start_bulk(OWNER_ID, urls)
+    if not urls: return
+    if autofill_channels():
+        added, total = pool_add(urls)
+        notify_owner(f"📥 Pool e {added} ta link joma hoyeche. Pool e ekhon: {total} ta.")
+    else:
+        start_bulk(OWNER_ID, urls)
 
 # ---------- Bulk Downloader ----------
 bulk_jobs = {}
@@ -1072,9 +1105,9 @@ def post_file_now(cid, fp):
     send_with_retry(_)
     if used: advance_channel_caption(cid)
 
-def process_link(url, cid, user_id):
-    mode = get_send_mode(user_id)
-    direct = mode == "channel" and is_direct(cid)
+def process_link(url, cid, user_id, force_queue=False):
+    mode = "channel" if force_queue else get_send_mode(user_id)
+    direct = (not force_queue) and mode == "channel" and is_direct(cid)
     if mode == "channel" and not direct:
         with queue_lock:
             if any(i.get("url") == url and i.get("channel") == cid for i in load_queue()):
@@ -1168,6 +1201,93 @@ def start_bulk(user_id, raw_urls):
     job_id = uuid.uuid4().hex[:8]; stop = threading.Event(); bulk_jobs[job_id] = stop
     threading.Thread(target=run_bulk, args=(user_id, cid, status, clean, job_id, stop), daemon=True).start()
     return len(clean)
+
+# ---------- Link pool + Auto-fill ----------
+pool_lock = threading.RLock()
+refill_lock = threading.Lock()
+refilling = set()
+empty_notified = set()
+
+def load_pool():
+    data = load_json("link_pool")
+    return data if isinstance(data, list) else []
+
+def save_pool(pool):
+    with pool_lock: save_json("link_pool", pool)
+
+def pool_add(urls):
+    with pool_lock:
+        pool = load_pool(); existing = set(pool); added = 0
+        for u in urls:
+            u = normalize_url(u)
+            if u not in existing: pool.append(u); existing.add(u); added += 1
+        save_pool(pool)
+        return added, len(pool)
+
+def pool_pop():
+    with pool_lock:
+        pool = load_pool()
+        if not pool: return None
+        u = pool.pop(0); save_pool(pool)
+        return u
+
+def is_autofill(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        return bool(ch and ch.get("autofill"))
+
+def toggle_autofill(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return None
+        ch["autofill"] = not ch.get("autofill", False)
+        save_channels()
+        return ch["autofill"]
+
+def autofill_channels():
+    with channels_lock: return [c for c, ch in channels.items() if ch.get("autofill")]
+
+def refill_channel(cid):
+    failed = []; done_slot = None
+    try:
+        while True:
+            url = pool_pop()
+            if not url: break
+            r, slot = process_link(url, cid, OWNER_ID, force_queue=True)
+            if r == "ok": done_slot = slot; break
+            failed.append(url)
+            time.sleep(1.5)
+        lines = []
+        left = len(load_pool())
+        if done_slot:
+            lines.append(f"🔁 Auto-fill: <b>{html.escape(str(cid))}</b> e 1 ta video queue te dilam ({pretty_time(done_slot)}). Pool e baki: {left} ta.")
+        else:
+            empty_notified.add(cid)
+            lines.append("⚠️ Auto-fill: pool e ar kono kaj korar moto link nai.")
+        if failed:
+            lines.append(f"\n❌ {len(failed)} ta link download hoyni, bad dilam:")
+            lines += [html.escape(u) for u in failed[:15]]
+            if len(failed) > 15: lines.append(f"... aro {len(failed) - 15} ta")
+        notify_owner("\n".join(lines))
+    except Exception as exc:
+        log.exception("refill %s: %s", cid, exc)
+    finally:
+        with refill_lock: refilling.discard(cid)
+
+def autofill_tick():
+    for cid in autofill_channels():
+        with refill_lock:
+            if cid in refilling: continue
+        with queue_lock: has_items = any(i.get("channel") == cid for i in load_queue())
+        if has_items: empty_notified.discard(cid); continue
+        if not load_pool():
+            if cid not in empty_notified:
+                empty_notified.add(cid)
+                notify_owner(f"📭 <b>{html.escape(str(cid))}</b> er queue khali, pool o khali. Inbox channel e link din ba /pooladd use korun.")
+            continue
+        empty_notified.discard(cid)
+        with refill_lock: refilling.add(cid)
+        threading.Thread(target=refill_channel, args=(cid,), daemon=True).start()
 
 # ---------- Entry ----------
 if __name__ == "__main__":
