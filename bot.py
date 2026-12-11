@@ -579,7 +579,10 @@ def screen_main(uid):
     if mode == "channel":
         lines.append("⚡ Upload: <b>Direct</b> (link dile sathe sathe)" if direct else "⏱ Upload: <b>Schedule</b> (slot onujayi)")
     af = is_autofill(cid)
-    lines.append(f"🔁 Auto-fill: <b>ON</b> (pool e {len(load_pool())} ta link)" if af else "🔁 Auto-fill: OFF")
+    if af:
+        ptotal, pnext = pool_status()
+        lines.append(f"🔁 Auto-fill: <b>ON</b> (pool: {ptotal} ta, porer: #{pnext})")
+    else: lines.append("🔁 Auto-fill: OFF")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
     lines.append(f"🕒 Slot: {format_channel_slots(cid)}")
     cc = len(channel_captions(cid))
@@ -731,7 +734,7 @@ def open_menu(m):
                      reply_markup=reply_keyboard())
     send_screen(m.chat.id, screen_main(m.from_user.id))
 
-@bot.message_handler(commands=["pool", "pooladd", "poolclear"])
+@bot.message_handler(commands=["pool", "pooladd", "poolclear", "poolreset"])
 def pool_cmd(m):
     if not is_admin_message(m): return deny(m)
     cmd = m.text.split()[0].split("@")[0].lower()
@@ -741,13 +744,18 @@ def pool_cmd(m):
         added, total = pool_add(urls)
         return bot.reply_to(m, f"📥 {added} ta notun link pool e add hoyeche.\nPool e ekhon: <b>{total}</b> ta.")
     if cmd == "/poolclear":
-        save_pool([])
+        save_json("link_pool", []); save_cursor(0)
         return bot.reply_to(m, "🗑 Pool khali kora hoyeche.")
+    if cmd == "/poolreset":
+        save_cursor(0)
+        return bot.reply_to(m, "🔄 Porer link ekhon #1.")
     pool = load_pool()
     if not pool: return bot.reply_to(m, "📭 Pool khali.")
-    lines = [f"📦 <b>Pool: {len(pool)} ta link</b>", "", "Porer gulo:"]
-    lines += [html.escape(u) for u in pool[:5]]
-    if len(pool) > 5: lines.append(f"... aro {len(pool) - 5} ta")
+    total, nxt = pool_status()
+    lines = [f"📦 <b>Pool: {total} ta link</b>", f"⏭ Porer link: <b>#{nxt}</b>", ""]
+    for k in range(min(5, total)):
+        n = (nxt - 1 + k) % total
+        lines.append(f"#{n + 1} {html.escape(pool[n])}")
     reply_long(m, lines)
 
 @bot.message_handler(commands=["testdb"])
@@ -1015,6 +1023,12 @@ def handle_any(m):
         if urls: start_bulk(m.from_user.id, urls)
         else: bot.reply_to(m, "Instagram/Facebook link pathan, ba post forward korun.")
         return
+    if m.text and forwarded and autofill_channels():
+        urls = URL_PATTERN.findall(m.text)
+        if urls:
+            added, _t = pool_add(urls)
+            note_forwarded_added(m.chat.id, added)
+            return
     if get_send_mode(m.from_user.id) == "download":
         bot.reply_to(m, "📥 Download mode on ache — forward post queue te jabe na.\nLink pathan, ba Menu theke Channel mode on korun.")
         return
@@ -1203,6 +1217,18 @@ def start_bulk(user_id, raw_urls):
     return len(clean)
 
 # ---------- Link pool + Auto-fill ----------
+fwd_lock = threading.Lock(); fwd_added = [0]; fwd_timer = [None]
+
+def note_forwarded_added(chat_id, added):
+    with fwd_lock:
+        fwd_added[0] += added
+        if fwd_timer[0]: fwd_timer[0].cancel()
+        def flush():
+            with fwd_lock: n = fwd_added[0]; fwd_added[0] = 0
+            try: bot.send_message(chat_id, f"📥 Forward theke {n} ta notun link pool e add hoyeche. Pool e ekhon: {len(load_pool())} ta.")
+            except Exception as exc: log.error("fwd note: %s", exc)
+        t = threading.Timer(3, flush); fwd_timer[0] = t; t.start()
+
 pool_lock = threading.RLock()
 refill_lock = threading.Lock()
 refilling = set()
@@ -1224,12 +1250,25 @@ def pool_add(urls):
         save_pool(pool)
         return added, len(pool)
 
-def pool_pop():
+def load_cursor():
+    d = load_json("pool_state")
+    try: return int(d.get("idx", 0)) if isinstance(d, dict) else 0
+    except Exception: return 0
+
+def save_cursor(i): save_json("pool_state", {"idx": int(i)})
+
+def pool_status():
+    pool = load_pool()
+    if not pool: return 0, 0
+    return len(pool), load_cursor() % len(pool) + 1
+
+def pool_next():
     with pool_lock:
         pool = load_pool()
         if not pool: return None
-        u = pool.pop(0); save_pool(pool)
-        return u
+        idx = load_cursor() % len(pool)
+        save_cursor((idx + 1) % len(pool))
+        return pool[idx], idx + 1, len(pool)
 
 def is_autofill(cid):
     with channels_lock:
@@ -1248,24 +1287,25 @@ def autofill_channels():
     with channels_lock: return [c for c, ch in channels.items() if ch.get("autofill")]
 
 def refill_channel(cid):
-    failed = []; done_slot = None
+    failed = []; done_slot = None; pos = total = 0
     try:
-        while True:
-            url = pool_pop()
-            if not url: break
+        for _ in range(len(load_pool())):
+            nxt = pool_next()
+            if not nxt: break
+            url, pos, total = nxt
             r, slot = process_link(url, cid, OWNER_ID, force_queue=True)
             if r == "ok": done_slot = slot; break
-            failed.append(url)
+            failed.append(f"#{pos} {url}")
             time.sleep(1.5)
         lines = []
-        left = len(load_pool())
         if done_slot:
-            lines.append(f"🔁 Auto-fill: <b>{html.escape(str(cid))}</b> e 1 ta video queue te dilam ({pretty_time(done_slot)}). Pool e baki: {left} ta.")
+            lines.append(f"🔁 Auto-fill: link <b>#{pos}/{total}</b> theke video <b>{html.escape(str(cid))}</b> e queue te dilam ({pretty_time(done_slot)}).")
+            if pos == total: lines.append("🔄 Pool shesh, porer bar abar #1 theke shuru hobe.")
         else:
             empty_notified.add(cid)
-            lines.append("⚠️ Auto-fill: pool e ar kono kaj korar moto link nai.")
+            lines.append("⚠️ Auto-fill: pool er kono link theke video download hoyni.")
         if failed:
-            lines.append(f"\n❌ {len(failed)} ta link download hoyni, bad dilam:")
+            lines.append(f"\n❌ {len(failed)} ta link download hoyni, skip korlam:")
             lines += [html.escape(u) for u in failed[:15]]
             if len(failed) > 15: lines.append(f"... aro {len(failed) - 15} ta")
         notify_owner("\n".join(lines))
