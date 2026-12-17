@@ -55,6 +55,7 @@ DEFAULT_CAPTION = os.environ.get("CAPTION", "")
 DEFAULT_SLOTS = os.environ.get("SLOT_TIMES", "08:00,09:00,10:00,11:00,12:00,17:00,18:00,19:00")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Dhaka"))
 PORT = int(os.environ.get("PORT", 10000))
+VERSION = "2.1.0-multichannel-pool"
 
 DOWNLOAD_DIR = "downloads"
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -76,7 +77,7 @@ app = Flask(__name__)
 def home(): return "Bot is alive!", 200
 
 @app.route("/health")
-def health(): return {"status": "ok"}, 200
+def health(): return {"status": "ok", "version": VERSION}, 200
 
 @app.route("/add", methods=["GET", "POST"])
 def api_add():
@@ -112,7 +113,7 @@ def parse_slot_list(text: str) -> list:
     if not slots: raise ValueError("empty")
     return sorted(slots)
 
-# ---------- Locks (Fixed Deadlock using RLock) ----------
+# ---------- Locks ----------
 channels_lock = threading.RLock()
 admins_lock = threading.RLock()
 queue_lock = threading.RLock()
@@ -128,6 +129,8 @@ def new_channel_entry(cid, title=""):
         "slots": parse_slot_list(DEFAULT_SLOTS),
         "captions": [c.strip() for c in DEFAULT_CAPTION.split("||") if c.strip()],
         "caption_index": 0,
+        "pool": [],          # per-channel link pool
+        "pool_cursor": 0,    # per-channel cursor
     }
 
 def save_channels():
@@ -139,8 +142,11 @@ def load_channels():
     data_list = load_json("channels")
     data = {}
     if isinstance(data_list, list):
-        for ch in data_list: data[ch["id"]] = ch
-    if not data: 
+        for ch in data_list:
+            ch.setdefault("pool", [])
+            ch.setdefault("pool_cursor", 0)
+            data[ch["id"]] = ch
+    if not data:
         data[DEFAULT_CHANNEL] = new_channel_entry(DEFAULT_CHANNEL)
     channels = data
     save_channels()
@@ -269,7 +275,7 @@ def remove_slot_value(cid, hhmm):
         ch["slots"] = [s for s in ch["slots"] if s != hhmm]; save_channels()
     return "ok"
 
-# ---------- Per-channel upload type (schedule / direct) ----------
+# ---------- Per-channel upload type ----------
 def is_direct(cid):
     with channels_lock:
         ch = channels.get(cid)
@@ -283,8 +289,8 @@ def toggle_direct(cid):
         save_channels()
         return ch["direct"]
 
-# ---------- Send mode (channel / only download) ----------
-send_modes = {}   # uid -> "channel" | "download"
+# ---------- Send mode ----------
+send_modes = {}
 
 def load_modes():
     global send_modes
@@ -580,7 +586,7 @@ def screen_main(uid):
         lines.append("⚡ Upload: <b>Direct</b> (link dile sathe sathe)" if direct else "⏱ Upload: <b>Schedule</b> (slot onujayi)")
     af = is_autofill(cid)
     if af:
-        ptotal, pnext = pool_status()
+        ptotal, pnext = pool_status(cid)
         lines.append(f"🔁 Auto-fill: <b>ON</b> (pool: {ptotal} ta, porer: #{pnext})")
     else: lines.append("🔁 Auto-fill: OFF")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
@@ -602,6 +608,7 @@ def screen_help(uid):
     kb = types.InlineKeyboardMarkup(); kb.row(*home_row())
     return ("ℹ️ <b>Help</b>\n\n• Post forward / link pathan — active channel e porer slot e jabe.\n"
             "• <b>Channel</b> → active channel select.\n• <b>Caption</b> serial onujayi bold hoye jabe.\n"
+            "• <b>Pool</b>: /pool /pooladd /poolclear /poolreset — protiti channel er alada pool.\n"
             "• Owner: /addchannel /delchannel /addadmin /deladmin"), kb
 
 def screen_queue(uid, page=0):
@@ -738,21 +745,23 @@ def open_menu(m):
 def pool_cmd(m):
     if not is_admin_message(m): return deny(m)
     cmd = m.text.split()[0].split("@")[0].lower()
+    cid = get_active_channel_id(m.from_user.id)
     if cmd == "/pooladd":
         urls = URL_PATTERN.findall(m.text)
         if not urls: return bot.reply_to(m, "Likhen: /pooladd link1 link2 ...")
-        added, total = pool_add(urls)
-        return bot.reply_to(m, f"📥 {added} ta notun link pool e add hoyeche.\nPool e ekhon: <b>{total}</b> ta.")
+        added, total = pool_add(cid, urls)
+        return bot.reply_to(m, f"📥 {added} ta notun link <b>{html.escape(str(cid))}</b> er pool e add hoyeche.\nPool e ekhon: <b>{total}</b> ta.")
     if cmd == "/poolclear":
-        save_json("link_pool", []); save_cursor(0)
-        return bot.reply_to(m, "🗑 Pool khali kora hoyeche.")
+        save_pool(cid, []); save_cursor(cid, 0)
+        return bot.reply_to(m, f"🗑 <b>{html.escape(str(cid))}</b> er pool khali kora hoyeche.")
     if cmd == "/poolreset":
-        save_cursor(0)
-        return bot.reply_to(m, "🔄 Porer link ekhon #1.")
-    pool = load_pool()
-    if not pool: return bot.reply_to(m, "📭 Pool khali.")
-    total, nxt = pool_status()
-    lines = [f"📦 <b>Pool: {total} ta link</b>", f"⏭ Porer link: <b>#{nxt}</b>", ""]
+        save_cursor(cid, 0)
+        return bot.reply_to(m, f"🔄 <b>{html.escape(str(cid))}</b> er porer link ekhon #1.")
+    pool = load_pool(cid)
+    if not pool: return bot.reply_to(m, f"📭 <b>{html.escape(str(cid))}</b> er pool khali.")
+    total, nxt = pool_status(cid)
+    lines = [f"📦 <b>Pool ({html.escape(str(cid))}): {total} ta link</b>",
+             f"⏭ Porer link: <b>#{nxt}</b>", ""]
     for k in range(min(5, total)):
         n = (nxt - 1 + k) % total
         lines.append(f"#{n + 1} {html.escape(pool[n])}")
@@ -765,7 +774,7 @@ def test_db(m):
         if load_json("test_ping"):
             bot.reply_to(m, "✅ Supabase 100% ঠিক আছে! ডেটা সেভ এবং লোড হচ্ছে।")
         else:
-            bot.reply_to(m, "⚠️ সেভ হয়েছে কিন্তু লোড হচ্ছে না।")
+            bot.reply_to(m, "⚠️ সেভ হয়েছে কিন্তু লোড হচ্ছে না।")
     else:
         bot.reply_to(m, "❌ সেভ হচ্ছে না! Render-এর লগ চেক করুন।")
 
@@ -936,6 +945,26 @@ def on_callback(call):
             elif parts[1] == "del":
                 if not is_owner(uid): toast = "❌ Owner only"
                 else: render(msg, screen_channel_del(uid))
+            elif parts[1] == "del" and len(parts) >= 3:
+                if not is_owner(uid): toast = "❌ Owner only"
+                else:
+                    with channels_lock: keys = list(channels.keys())
+                    idx = int(parts[2]) - 1
+                    if 0 <= idx < len(keys):
+                        target = keys[idx]
+                        with channels_lock:
+                            if len(channels) <= 1: toast = "❌ Shesh channel"
+                            else:
+                                channels.pop(target, None); save_channels()
+                                for k, v in list(active_channels.items()):
+                                    if v == target and channels:
+                                        active_channels[k] = next(iter(channels.keys()))
+                                save_active()
+                                with queue_lock:
+                                    items = [i for i in load_queue() if i.get("channel") != target]
+                                    save_queue(items)
+                                toast = "🗑 Channel bad"
+                    render(msg, screen_channels(uid))
         elif key == "b":
             ev = bulk_jobs.get(parts[1])
             if ev: ev.set(); toast = "⏹ Stop cholche"
@@ -950,26 +979,6 @@ def on_callback(call):
                     items = [i for i in load_queue() if i.get("channel") != cid]
                     save_queue(items)
                 toast = "🗑 Clear"; render(msg, screen_main(uid))
-        elif key == "ch" and parts[1] == "del" and len(parts) >= 3:
-            if not is_owner(uid): toast = "❌ Owner only"
-            else:
-                with channels_lock: keys = list(channels.keys())
-                idx = int(parts[2]) - 1
-                if 0 <= idx < len(keys):
-                    target = keys[idx]
-                    with channels_lock:
-                        if len(channels) <= 1: toast = "❌ Shesh channel"
-                        else:
-                            channels.pop(target, None); save_channels()
-                            for k, v in list(active_channels.items()):
-                                if v == target and channels:
-                                    active_channels[k] = next(iter(channels.keys()))
-                            save_active()
-                            with queue_lock:
-                                items = [i for i in load_queue() if i.get("channel") != target]
-                                save_queue(items)
-                            toast = "🗑 Channel bad"
-                render(msg, screen_channels(uid))
     except Exception as exc:
         log.exception("cb: %s", exc); toast = "❌ Error"
     finally:
@@ -1026,8 +1035,9 @@ def handle_any(m):
     if m.text and forwarded and autofill_channels():
         urls = URL_PATTERN.findall(m.text)
         if urls:
-            added, _t = pool_add(urls)
-            note_forwarded_added(m.chat.id, added)
+            cid = get_active_channel_id(m.from_user.id)
+            added, _t = pool_add(cid, urls)
+            note_forwarded_added(m.chat.id, added, cid)
             return
     if get_send_mode(m.from_user.id) == "download":
         bot.reply_to(m, "📥 Download mode on ache — forward post queue te jabe na.\nLink pathan, ba Menu theke Channel mode on korun.")
@@ -1059,9 +1069,13 @@ def handle_channel_post(m):
     if str(chat.id) != INBOX_CHANNEL_ID: return
     urls = URL_PATTERN.findall(m.text or "")
     if not urls: return
-    if autofill_channels():
-        added, total = pool_add(urls)
-        notify_owner(f"📥 Pool e {added} ta link joma hoyeche. Pool e ekhon: {total} ta.")
+    af_chs = autofill_channels()
+    if af_chs:
+        total_msg = []
+        for cid in af_chs:
+            added, total = pool_add(cid, urls)
+            total_msg.append(f"• {html.escape(str(cid))}: +{added} (মোট {total})")
+        notify_owner("📥 Pool e link joma hoyeche:\n" + "\n".join(total_msg))
     else:
         start_bulk(OWNER_ID, urls)
 
@@ -1216,58 +1230,76 @@ def start_bulk(user_id, raw_urls):
     threading.Thread(target=run_bulk, args=(user_id, cid, status, clean, job_id, stop), daemon=True).start()
     return len(clean)
 
-# ---------- Link pool + Auto-fill ----------
+# ---------- Per-channel Link pool + Auto-fill ----------
 fwd_lock = threading.Lock(); fwd_added = [0]; fwd_timer = [None]
 
-def note_forwarded_added(chat_id, added):
+def note_forwarded_added(chat_id, added, cid):
     with fwd_lock:
         fwd_added[0] += added
         if fwd_timer[0]: fwd_timer[0].cancel()
         def flush():
             with fwd_lock: n = fwd_added[0]; fwd_added[0] = 0
-            try: bot.send_message(chat_id, f"📥 Forward theke {n} ta notun link pool e add hoyeche. Pool e ekhon: {len(load_pool())} ta.")
+            try: bot.send_message(chat_id, f"📥 Forward theke {n} ta notun link <b>{html.escape(str(cid))}</b> er pool e add hoyeche. Pool e ekhon: {len(load_pool(cid))} ta.")
             except Exception as exc: log.error("fwd note: %s", exc)
         t = threading.Timer(3, flush); fwd_timer[0] = t; t.start()
 
-pool_lock = threading.RLock()
 refill_lock = threading.Lock()
 refilling = set()
 empty_notified = set()
 
-def load_pool():
-    data = load_json("link_pool")
-    return data if isinstance(data, list) else []
+def load_pool(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        return list(ch.get("pool", [])) if ch else []
 
-def save_pool(pool):
-    with pool_lock: save_json("link_pool", pool)
+def save_pool(cid, pool):
+    with channels_lock:
+        ch = channels.get(cid)
+        if ch:
+            ch["pool"] = pool
+            save_channels()
 
-def pool_add(urls):
-    with pool_lock:
-        pool = load_pool(); existing = set(pool); added = 0
+def pool_add(cid, urls):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return 0, 0
+        pool = list(ch.get("pool", []))
+        existing = set(pool); added = 0
         for u in urls:
             u = normalize_url(u)
-            if u not in existing: pool.append(u); existing.add(u); added += 1
-        save_pool(pool)
+            if u not in existing:
+                pool.append(u); existing.add(u); added += 1
+        ch["pool"] = pool
+        save_channels()
         return added, len(pool)
 
-def load_cursor():
-    d = load_json("pool_state")
-    try: return int(d.get("idx", 0)) if isinstance(d, dict) else 0
-    except Exception: return 0
+def load_cursor(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        try: return int(ch.get("pool_cursor", 0)) if ch else 0
+        except Exception: return 0
 
-def save_cursor(i): save_json("pool_state", {"idx": int(i)})
+def save_cursor(cid, i):
+    with channels_lock:
+        ch = channels.get(cid)
+        if ch:
+            ch["pool_cursor"] = int(i)
+            save_channels()
 
-def pool_status():
-    pool = load_pool()
+def pool_status(cid):
+    pool = load_pool(cid)
     if not pool: return 0, 0
-    return len(pool), load_cursor() % len(pool) + 1
+    return len(pool), load_cursor(cid) % len(pool) + 1
 
-def pool_next():
-    with pool_lock:
-        pool = load_pool()
+def pool_next(cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return None
+        pool = list(ch.get("pool", []))
         if not pool: return None
-        idx = load_cursor() % len(pool)
-        save_cursor((idx + 1) % len(pool))
+        idx = int(ch.get("pool_cursor", 0)) % len(pool)
+        ch["pool_cursor"] = (idx + 1) % len(pool)
+        save_channels()
         return pool[idx], idx + 1, len(pool)
 
 def is_autofill(cid):
@@ -1289,8 +1321,9 @@ def autofill_channels():
 def refill_channel(cid):
     failed = []; done_slot = None; pos = total = 0
     try:
-        for _ in range(len(load_pool())):
-            nxt = pool_next()
+        pool = load_pool(cid)
+        for _ in range(len(pool)):
+            nxt = pool_next(cid)
             if not nxt: break
             url, pos, total = nxt
             r, slot = process_link(url, cid, OWNER_ID, force_queue=True)
@@ -1320,7 +1353,7 @@ def autofill_tick():
             if cid in refilling: continue
         with queue_lock: has_items = any(i.get("channel") == cid for i in load_queue())
         if has_items: empty_notified.discard(cid); continue
-        if not load_pool():
+        if not load_pool(cid):
             if cid not in empty_notified:
                 empty_notified.add(cid)
                 notify_owner(f"📭 <b>{html.escape(str(cid))}</b> er queue khali, pool o khali. Inbox channel e link din ba /pooladd use korun.")
@@ -1339,5 +1372,15 @@ if __name__ == "__main__":
     threading.Thread(target=scheduler_loop, daemon=True).start()
     log.info("API: %s | Inbox: %s", "ON" if API_KEY else "OFF", INBOX_CHANNEL_ID or "not set")
     log.info("Channels: %s | Admins: %s", list(channels.keys()), sorted(admins))
+    # Deploy notification
+    try:
+        notify_owner(
+            f"🚀 <b>Bot deployed!</b>\n"
+            f"Version: <code>{VERSION}</code>\n"
+            f"Channels: {len(channels)} ta\n"
+            f"Inbox: {'ON' if INBOX_CHANNEL_ID else 'OFF'}"
+        )
+    except Exception as exc:
+        log.error("deploy notify: %s", exc)
     bot.infinity_polling(timeout=30, long_polling_timeout=30,
                          allowed_updates=["message","callback_query","channel_post"])
