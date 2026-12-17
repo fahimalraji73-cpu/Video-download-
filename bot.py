@@ -55,7 +55,7 @@ DEFAULT_CAPTION = os.environ.get("CAPTION", "")
 DEFAULT_SLOTS = os.environ.get("SLOT_TIMES", "08:00,09:00,10:00,11:00,12:00,17:00,18:00,19:00")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Dhaka"))
 PORT = int(os.environ.get("PORT", 10000))
-VERSION = "2.1.0-multichannel-pool"
+VERSION = "2.2.0-mirror-channel"
 
 DOWNLOAD_DIR = "downloads"
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -131,6 +131,7 @@ def new_channel_entry(cid, title=""):
         "caption_index": 0,
         "pool": [],          # per-channel link pool
         "pool_cursor": 0,    # per-channel cursor
+        "mirror_to": [],     # এই চ্যানেলের পোস্ট যে চ্যানেলগুলোতে mirror হবে
     }
 
 def save_channels():
@@ -145,6 +146,7 @@ def load_channels():
         for ch in data_list:
             ch.setdefault("pool", [])
             ch.setdefault("pool_cursor", 0)
+            ch.setdefault("mirror_to", [])
             data[ch["id"]] = ch
     if not data:
         data[DEFAULT_CHANNEL] = new_channel_entry(DEFAULT_CHANNEL)
@@ -274,6 +276,60 @@ def remove_slot_value(cid, hhmm):
         if len(ch["slots"]) <= 1: return "last"
         ch["slots"] = [s for s in ch["slots"] if s != hhmm]; save_channels()
     return "ok"
+
+# ---------- Mirror helpers ----------
+def get_mirror_targets(cid):
+    """cid এর mirror_to লিস্ট রিটার্ন করে (valid চ্যানেল ফিল্টার করে)।"""
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return []
+        targets = []
+        for t in ch.get("mirror_to", []):
+            if t in channels and t != cid:
+                targets.append(t)
+        return targets
+
+def set_mirror_targets(cid, targets):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return False
+        ch["mirror_to"] = [t for t in targets if t in channels and t != cid]
+        save_channels()
+        return True
+
+def add_mirror_target(cid, target_cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch or target_cid not in channels or target_cid == cid:
+            return False
+        lst = list(ch.get("mirror_to", []))
+        if target_cid in lst: return False
+        lst.append(target_cid)
+        ch["mirror_to"] = lst
+        save_channels()
+        return True
+
+def remove_mirror_target(cid, target_cid):
+    with channels_lock:
+        ch = channels.get(cid)
+        if not ch: return False
+        lst = list(ch.get("mirror_to", []))
+        if target_cid not in lst: return False
+        lst.remove(target_cid)
+        ch["mirror_to"] = lst
+        save_channels()
+        return True
+
+def format_mirror_targets(cid):
+    targets = get_mirror_targets(cid)
+    if not targets: return "—"
+    lines = []
+    with channels_lock:
+        for t in targets:
+            ch = channels.get(t)
+            title = ch["title"] if ch else t
+            lines.append(f"• {html.escape(title)} (<code>{html.escape(t)}</code>)")
+    return "\n".join(lines)
 
 # ---------- Per-channel upload type ----------
 def is_direct(cid):
@@ -441,6 +497,7 @@ def build_caption_kw(cid):
     return {"caption": f"<b>{html.escape(cap)}</b>", "parse_mode": "HTML"}
 
 def send_item(item):
+    """একটি channel-এ item পাঠায়।"""
     cid = item.get("channel") or DEFAULT_CHANNEL
     kind = item.get("kind", "video")
     if kind == "copy":
@@ -466,18 +523,67 @@ def send_item(item):
     else: raise ValueError(f"Unknown kind: {kind}")
     if used_bot_cap: advance_channel_caption(cid)
 
+def mirror_to_targets(item, targets, source_cid):
+    """item টি প্রতিটি target চ্যানেলে পাঠায় (mirror)।"""
+    errors = []
+    for t in targets:
+        try:
+            mirrored = dict(item)
+            mirrored["channel"] = t
+            # mirror চ্যানেলের নিজের caption ব্যবহার করতে চাইলে:
+            mirrored.pop("orig_caption", None)
+            send_item(mirrored)
+        except Exception as exc:
+            log.warning("mirror -> %s fail: %s", t, exc)
+            errors.append((t, str(exc)))
+    return errors
+
 def post_item(item):
+    """item channel-এ পাঠায় + mirror_to চ্যানেলগুলোতেও পাঠায়।"""
+    cid = item.get("channel") or DEFAULT_CHANNEL
+    targets = get_mirror_targets(cid)
+
+    # ১) মূল চ্যানেলে পাঠাও
     if item.get("file_id") or item.get("kind") == "copy":
-        send_item(item); return
-    cid = item.get("channel") or DEFAULT_CHANNEL; fp = None
-    try:
-        fp = download_video(item["url"])
-        if os.path.getsize(fp) > MAX_FILE_SIZE: raise ValueError("Video 50 MB-er boro.")
-        kw = build_caption_kw(cid); used = bool(kw)
-        with open(fp, "rb") as v:
-            bot.send_video(cid, v, supports_streaming=True, timeout=120, **kw)
-        if used: advance_channel_caption(cid)
-    finally: safe_remove(fp)
+        send_item(item)
+    else:
+        fp = None
+        try:
+            fp = download_video(item["url"])
+            if os.path.getsize(fp) > MAX_FILE_SIZE: raise ValueError("Video 50 MB-er boro.")
+            kw = build_caption_kw(cid); used = bool(kw)
+            with open(fp, "rb") as v:
+                bot.send_video(cid, v, supports_streaming=True, timeout=120, **kw)
+            if used: advance_channel_caption(cid)
+            # mirror করার জন্য file_id সংরক্ষণ করি
+            sent = bot.send_video  # placeholder; নিচে mirror-এ একই ফাইল পাঠাব
+        finally: safe_remove(fp)
+
+    # ২) mirror targets-এ পাঠাও
+    if targets:
+        if item.get("file_id") or item.get("kind") == "copy":
+            errs = mirror_to_targets(item, targets, cid)
+            if errs:
+                notify_owner("⚠️ Mirror fail:\n" + "\n".join(f"• {html.escape(t)}: {html.escape(e)}" for t, e in errs))
+        else:
+            # URL থেকে ডাউনলোড করে প্রতিটি target-এ পাঠাও
+            fp = None
+            try:
+                fp = download_video(item["url"])
+                if os.path.getsize(fp) > MAX_FILE_SIZE:
+                    notify_owner("⚠️ Mirror fail: video 50 MB-er boro.")
+                    return
+                for t in targets:
+                    try:
+                        kw = build_caption_kw(t); used = bool(kw)
+                        with open(fp, "rb") as v:
+                            bot.send_video(t, v, supports_streaming=True, timeout=120, **kw)
+                        if used: advance_channel_caption(t)
+                    except Exception as exc:
+                        log.warning("mirror url -> %s fail: %s", t, exc)
+                        notify_owner(f"⚠️ Mirror fail ({html.escape(str(t))}): {html.escape(str(exc))}")
+            finally:
+                safe_remove(fp)
 
 def process_due():
     now = now_local()
@@ -589,6 +695,9 @@ def screen_main(uid):
         ptotal, pnext = pool_status(cid)
         lines.append(f"🔁 Auto-fill: <b>ON</b> (pool: {ptotal} ta, porer: #{pnext})")
     else: lines.append("🔁 Auto-fill: OFF")
+    mt = get_mirror_targets(cid)
+    if mt:
+        lines.append(f"🔗 Mirror: <b>{len(mt)} ta channel</b>")
     if items: lines.append(f"⏭ Porer: {pretty_time(parse_time(items[0]['time']))}")
     lines.append(f"🕒 Slot: {format_channel_slots(cid)}")
     cc = len(channel_captions(cid))
@@ -599,6 +708,7 @@ def screen_main(uid):
     if mode == "channel":
         kb.row(btn("⚡ Upload: Direct" if direct else "⏱ Upload: Schedule", "dr:t"))
     kb.row(btn("🔁 Auto-fill: ✅ ON" if af else "🔁 Auto-fill: OFF", "af:t"))
+    kb.row(btn("🔗 Mirror", "mr:list"))
     kb.row(btn("📅 Queue", "q:l:0"), btn("🕒 Slots", "s:list"))
     kb.row(btn("📝 Caption", "c:show"), btn("📡 Channel", "ch:list"))
     kb.row(btn("🗑 Shob bad den", "x:ask"), btn("ℹ️ Help", "h:help"))
@@ -609,7 +719,57 @@ def screen_help(uid):
     return ("ℹ️ <b>Help</b>\n\n• Post forward / link pathan — active channel e porer slot e jabe.\n"
             "• <b>Channel</b> → active channel select.\n• <b>Caption</b> serial onujayi bold hoye jabe.\n"
             "• <b>Pool</b>: /pool /pooladd /poolclear /poolreset — protiti channel er alada pool.\n"
+            "• <b>Mirror</b>: ek channel er video onno channel e copy korte.\n"
             "• Owner: /addchannel /delchannel /addadmin /deladmin"), kb
+
+def screen_mirror(uid):
+    cid = get_active_channel_id(uid)
+    ch = get_active_channel(uid)
+    name = html.escape(ch["title"]) if ch else cid
+    targets = get_mirror_targets(cid)
+    lines = [f"🔗 <b>Mirror</b> — {name}",
+             "",
+             "Ei channel e je video/post jabe, segulo nicher channel gulote o jabe:",
+             ""]
+    if targets:
+        lines.append(format_mirror_targets(cid))
+    else:
+        lines.append("— kono target nai —")
+    kb = types.InlineKeyboardMarkup()
+    kb.row(btn("➕ Target add", "mr:add"), btn("➖ Target bad", "mr:del"))
+    kb.row(*home_row())
+    return "\n".join(lines), kb
+
+def screen_mirror_add(uid):
+    cid = get_active_channel_id(uid)
+    with channels_lock: items = list(channels.items())
+    targets = set(get_mirror_targets(cid))
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    added = 0
+    for i, (other_cid, ch) in enumerate(items, start=1):
+        if other_cid == cid or other_cid in targets: continue
+        kb.add(btn(f"➕ {ch['title']}"[:60], f"mra:{other_cid}"))
+        added += 1
+    if added == 0:
+        kb.row(btn("⬅️ Back", "mr:list"))
+        return "➕ Add korar moto kono channel nai.", kb
+    kb.row(btn("⬅️ Back", "mr:list"))
+    return "➕ Kon channel e mirror korbo?", kb
+
+def screen_mirror_del(uid):
+    cid = get_active_channel_id(uid)
+    targets = get_mirror_targets(cid)
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    if not targets:
+        kb.row(btn("⬅️ Back", "mr:list"))
+        return "➖ Kono target nai.", kb
+    with channels_lock:
+        for t in targets:
+            ch = channels.get(t)
+            title = ch["title"] if ch else t
+            kb.add(btn(f"❌ {title}"[:60], f"mrd:{t}"))
+    kb.row(btn("⬅️ Back", "mr:list"))
+    return "➖ Kon target bad dibo?", kb
 
 def screen_queue(uid, page=0):
     cid = get_active_channel_id(uid)
@@ -711,7 +871,9 @@ def screen_channels(uid):
     kb = types.InlineKeyboardMarkup(row_width=1)
     for i, (cid, ch) in enumerate(items, start=1):
         mark = "✅" if cid == active else "▫️"
-        kb.add(btn(f"{mark} {ch['title']}"[:60], f"ch:set:{i}"))
+        mt = len(ch.get("mirror_to", []))
+        suffix = f" 🔗{mt}" if mt else ""
+        kb.add(btn(f"{mark} {ch['title']}{suffix}"[:60], f"ch:set:{i}"))
     if is_owner(uid):
         kb.row(btn("➕ Channel add", "ch:add"), btn("➖ Bad", "ch:del"))
     kb.row(*home_row())
@@ -766,6 +928,47 @@ def pool_cmd(m):
         n = (nxt - 1 + k) % total
         lines.append(f"#{n + 1} {html.escape(pool[n])}")
     reply_long(m, lines)
+
+@bot.message_handler(commands=["mirror", "mirroradd", "mirrordel", "mirrorclear"])
+def mirror_cmd(m):
+    if not is_admin_message(m): return deny(m)
+    cmd = m.text.split()[0].split("@")[0].lower()
+    uid = m.from_user.id
+    cid = get_active_channel_id(uid)
+    if cmd == "/mirror":
+        send_screen(m.chat.id, screen_mirror(uid)); return
+    if cmd == "/mirroradd":
+        parts = m.text.split()
+        if len(parts) < 2:
+            return bot.reply_to(m, "Likhen: /mirroradd @channel ba channel_id")
+        target_raw = parts[1]
+        try:
+            chat = bot.get_chat(target_raw); real = str(chat.id)
+        except Exception:
+            real = target_raw
+        if add_mirror_target(cid, real):
+            bot.reply_to(m, f"✅ <b>{html.escape(str(cid))}</b> → <b>{html.escape(real)}</b> mirror add hoyeche.")
+        else:
+            bot.reply_to(m, "⚠️ Add fail (already ache / nai / same channel).")
+        return
+    if cmd == "/mirrordel":
+        parts = m.text.split()
+        if len(parts) < 2:
+            return bot.reply_to(m, "Likhen: /mirrordel @channel ba channel_id")
+        target_raw = parts[1]
+        try:
+            chat = bot.get_chat(target_raw); real = str(chat.id)
+        except Exception:
+            real = target_raw
+        if remove_mirror_target(cid, real):
+            bot.reply_to(m, f"🗑 Mirror bad: <code>{html.escape(real)}</code>")
+        else:
+            bot.reply_to(m, "⚠️ Nai.")
+        return
+    if cmd == "/mirrorclear":
+        set_mirror_targets(cid, [])
+        bot.reply_to(m, f"🗑 <b>{html.escape(str(cid))}</b> er shob mirror bad.")
+        return
 
 @bot.message_handler(commands=["testdb"])
 def test_db(m):
@@ -869,6 +1072,24 @@ def on_callback(call):
             new = toggle_send_mode(uid)
             toast = "📡 Channel e jabe" if new == "channel" else "📥 Shudhu download"
             render(msg, screen_main(uid))
+        elif key == "mr":
+            if parts[1] == "list": render(msg, screen_mirror(uid))
+            elif parts[1] == "add": render(msg, screen_mirror_add(uid))
+            elif parts[1] == "del": render(msg, screen_mirror_del(uid))
+        elif key == "mra":
+            target = parts[1] if len(parts) > 1 else ""
+            if add_mirror_target(cid, target):
+                toast = "✅ Target add"
+            else:
+                toast = "⚠️ Add fail"
+            render(msg, screen_mirror(uid))
+        elif key == "mrd":
+            target = parts[1] if len(parts) > 1 else ""
+            if remove_mirror_target(cid, target):
+                toast = "🗑 Target bad"
+            else:
+                toast = "⚠️ Nai"
+            render(msg, screen_mirror(uid))
         elif key == "q": render(msg, screen_queue(uid, int(parts[2])))
         elif key == "qi": render(msg, screen_item(uid, parts[1]))
         elif key == "qt": render(msg, screen_time(uid, parts[1]))
@@ -960,6 +1181,11 @@ def on_callback(call):
                                     if v == target and channels:
                                         active_channels[k] = next(iter(channels.keys()))
                                 save_active()
+                                # mirror_to থেকে target বাদ দাও
+                                for ch in channels.values():
+                                    if target in ch.get("mirror_to", []):
+                                        ch["mirror_to"] = [t for t in ch["mirror_to"] if t != target]
+                                save_channels()
                                 with queue_lock:
                                     items = [i for i in load_queue() if i.get("channel") != target]
                                     save_queue(items)
@@ -1004,16 +1230,21 @@ def schedule_post(m):
                  "source": "forward"}
     if is_direct(cid):
         entry["channel"] = cid
-        try: send_item(entry)
+        try:
+            post_item(entry)  # direct + mirror
         except Exception as exc:
             return bot.reply_to(m, f"❌ Direct upload fail: {html.escape(str(exc))}")
-        return bot.reply_to(m, f"✅ <b>{html.escape(str(cid))}</b> e direct upload hoyeche.")
+        mt = len(get_mirror_targets(cid))
+        extra = f" + 🔗 {mt} mirror" if mt else ""
+        return bot.reply_to(m, f"✅ <b>{html.escape(str(cid))}</b> e direct upload hoyeche{extra}.")
     slot = enqueue(entry, cid)
     note = ""
     if entry["kind"] in CAPTION_KINDS:
         if entry.get("orig_caption"): note = "\n(post-er nijer caption)"
         elif get_channel_caption(cid): note = "\n(caption bold hoye serial onujayi jabe)"
         else: note = "\n(caption jabe na)"
+    mt = len(get_mirror_targets(cid))
+    if mt: note += f"\n🔗 {mt} ta channel e mirror hobe."
     bot.reply_to(m, f"✅ <b>{html.escape(str(cid))}</b> e jabe: <b>{pretty_time(slot)}</b>{note}")
 
 @bot.message_handler(content_types=["text","photo","video","animation","document","audio","voice","video_note","sticker","poll"])
@@ -1150,6 +1381,13 @@ def process_link(url, cid, user_id, force_queue=False):
                 return "sent", None
             if direct:
                 post_file_now(cid, fp)
+                # direct + mirror: target চ্যানেলগুলিতেও পাঠাও
+                targets = get_mirror_targets(cid)
+                for t in targets:
+                    try:
+                        post_file_now(t, fp)
+                    except Exception as exc:
+                        log.warning("mirror direct -> %s fail: %s", t, exc)
                 return "direct", None
             sent = send_saved_video(user_id, fp)
         if sent.video: kind, media = "video", sent.video
@@ -1372,7 +1610,6 @@ if __name__ == "__main__":
     threading.Thread(target=scheduler_loop, daemon=True).start()
     log.info("API: %s | Inbox: %s", "ON" if API_KEY else "OFF", INBOX_CHANNEL_ID or "not set")
     log.info("Channels: %s | Admins: %s", list(channels.keys()), sorted(admins))
-    # Deploy notification
     try:
         notify_owner(
             f"🚀 <b>Bot deployed!</b>\n"
